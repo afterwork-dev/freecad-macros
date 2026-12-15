@@ -1,0 +1,292 @@
+# -*- coding: utf-8 -*-
+"""
+MeshToBody - turn an STL (or OBJ/PLY) mesh into an editable Part Design Body.
+
+How to use
+    * Select one or more meshes in the tree and run the macro, or
+    * run it with nothing selected and pick a file.
+
+What it does
+    import -> repair (on a copy) -> shape -> solid -> refine -> Body
+    The original mesh is kept, just hidden. Ctrl/Cmd+Z undoes everything.
+
+Written for FreeCAD 1.1.
+"""
+
+__Name__ = "Mesh to Body"
+__Comment__ = "Turn an STL mesh into an editable Part Design Body"
+__Version__ = "1.0"
+
+import os
+
+import FreeCAD as App
+import Mesh
+import Part
+
+# ---- Settings you may want to change ---------------------------------------
+SEW_TOLERANCE = 0.01      # mm, how far apart edges may be and still be joined
+MANY_TRIANGLES = 50000    # above this, the macro offers to simplify the mesh
+SIMPLIFY_DEVIATION = 0.02 # mm, higher = fewer triangles, less accurate
+# ----------------------------------------------------------------------------
+
+
+class ConversionError(Exception):
+    """A problem the user can understand and act on."""
+
+
+def log(text):
+    App.Console.PrintMessage("Mesh to Body: %s\n" % text)
+
+
+def signed_volume(mesh):
+    """Positive if the surface faces outwards, negative for an inner cavity."""
+    points, facets = mesh.Topology
+    total = 0.0
+    for a, b, c in facets:
+        total += points[a].dot(points[b].cross(points[c]))
+    return total / 6.0
+
+
+def repair(mesh):
+    """Repair the mesh in place and return a list of what was done."""
+    done = []
+    before = mesh.CountFacets
+    mesh.removeDuplicatedPoints()
+    mesh.removeDuplicatedFacets()
+    mesh.fixIndices()
+    if mesh.CountFacets != before:
+        done.append("removed duplicate triangles")
+    if mesh.hasNonManifolds():
+        mesh.removeNonManifolds()
+        done.append("removed badly connected triangles")
+    if mesh.hasNonUniformOrientedFacets():
+        mesh.harmonizeNormals()
+        done.append("fixed flipped triangles")
+    if not mesh.isSolid():
+        mesh.fillupHoles(1000, 0)
+        if mesh.hasNonUniformOrientedFacets():
+            mesh.harmonizeNormals()
+        done.append("filled holes")
+    return done
+
+
+def mesh_to_shell(mesh):
+    shape = Part.Shape()
+    shape.makeShapeFromMesh(mesh.Topology, SEW_TOLERANCE)
+    if len(shape.Shells) != 1 or not shape.Shells[0].isClosed():
+        shape.sewShape()
+    if len(shape.Shells) != 1 or not shape.Shells[0].isClosed():
+        raise ConversionError("The surface could not be closed.")
+    return shape.Shells[0]
+
+
+def outward(solid):
+    if solid.Volume < 0:
+        solid = solid.reversed()
+    return solid
+
+
+def mesh_to_shape(mesh):
+    """Return one refined, valid shape made of solids."""
+    outer, cavities = [], []
+    for part in mesh.getSeparateComponents():
+        if not part.isSolid():
+            raise ConversionError("The mesh still has holes after the repair.")
+        volume = signed_volume(part)
+        if abs(volume) < 1e-6:
+            continue
+        solid = outward(Part.makeSolid(mesh_to_shell(part)))
+        (outer if volume > 0 else cavities).append(solid)
+
+    if not outer:  # the whole mesh is inside out
+        outer, cavities = cavities, []
+    if not outer:
+        raise ConversionError("The mesh has no volume.")
+
+    # Refine first: it makes the steps below much faster.
+    outer = [refine(s) for s in outer]
+    cavities = [refine(s) for s in cavities]
+
+    result = outer[0]
+    if len(outer) > 1:
+        touching = any(
+            a.BoundBox.intersect(b.BoundBox)
+            for i, a in enumerate(outer)
+            for b in outer[i + 1:]
+        )
+        if touching:
+            result = refine(outer[0].multiFuse(outer[1:]))
+        else:
+            result = Part.makeCompound(outer)
+    if cavities:
+        result = result.cut(cavities)
+
+    if not result.Solids or not result.isValid():
+        raise ConversionError("The resulting solid has errors.")
+    if len(result.Solids) == 1:
+        result = result.Solids[0]
+    return result
+
+
+def refine(shape):
+    """Merge the triangles on flat faces; keep the input if that fails."""
+    try:
+        refined = shape.removeSplitter()
+        same = abs(refined.Volume - shape.Volume) <= 1e-3 * abs(shape.Volume)
+        if refined.Solids and refined.isValid() and same:
+            return refined
+    except Exception as error:
+        log("refine failed (%s)" % error)
+    log("could not merge the flat faces, keeping the triangles")
+    return shape
+
+
+def make_body(doc, shape, label):
+    solid = doc.addObject("Part::Feature", "Solid")
+    solid.Label = label + " (Solid)"
+    solid.Shape = shape
+    body = doc.addObject("PartDesign::Body", "Body")
+    body.Label = label + " (Body)"
+    if hasattr(body, "AllowCompound"):
+        body.AllowCompound = True
+    body.BaseFeature = solid
+    doc.recompute()
+    if not body.Shape.Solids:
+        raise ConversionError("FreeCAD could not create the Body.")
+    if App.GuiUp:
+        solid.ViewObject.Visibility = False
+    return body
+
+
+def convert(doc, mesh_object, simplify=False):
+    """Convert one mesh object. Returns the Body and a list of repairs."""
+    mesh = mesh_object.Mesh.copy()
+    # Bake the position into the mesh, so the Body ends up in the same place.
+    mesh.transform(mesh_object.getGlobalPlacement().toMatrix())
+    mesh.Placement = App.Placement()
+    done = repair(mesh)
+    shape = None
+    if simplify:
+        small = mesh.copy()
+        small.decimate(SIMPLIFY_DEVIATION, 0.9)
+        repair(small)
+        try:
+            shape = mesh_to_shape(small)
+            done.append("simplified %d to %d triangles" % (
+                mesh.CountFacets, small.CountFacets))
+        except Exception as error:
+            # Simplifying can tear thin or flat parts open.
+            log("simplifying did not work (%s), using all triangles" % error)
+    if shape is None:
+        shape = mesh_to_shape(mesh)
+    return make_body(doc, shape, mesh_object.Label), done
+
+
+# ---- User interface ---------------------------------------------------------
+
+def ask_files(QtWidgets, window):
+    settings = App.ParamGet("User parameter:BaseApp/Preferences/Macro/MeshToBody")
+    folder = settings.GetString("Folder", os.path.expanduser("~"))
+    files, _ = QtWidgets.QFileDialog.getOpenFileNames(
+        window, "Choose a mesh", folder, "Meshes (*.stl *.STL *.obj *.OBJ *.ply *.PLY)"
+    )
+    if files:
+        settings.SetString("Folder", os.path.dirname(files[0]))
+    return files
+
+
+def ask_simplify(QtWidgets, window, label, count):
+    """True = simplify, False = keep all triangles, None = cancel."""
+    box = QtWidgets.QMessageBox(window)
+    box.setWindowTitle(__Name__)
+    box.setText("%s has %s triangles." % (label, format(count, ",")))
+    box.setInformativeText(
+        "Converting that many can take a while. Simplifying is faster, but "
+        "changes curved surfaces slightly."
+    )
+    yes = box.addButton("Simplify", QtWidgets.QMessageBox.AcceptRole)
+    no = box.addButton("Keep all", QtWidgets.QMessageBox.DestructiveRole)
+    box.addButton(QtWidgets.QMessageBox.Cancel)
+    box.setDefaultButton(yes)
+    box.exec()
+    if box.clickedButton() == yes:
+        return True
+    if box.clickedButton() == no:
+        return False
+    return None
+
+
+def main():
+    import FreeCADGui as Gui
+    from PySide import QtCore, QtGui, QtWidgets
+
+    window = Gui.getMainWindow()
+    meshes = [o for o in Gui.Selection.getSelection() if o.isDerivedFrom("Mesh::Feature")]
+    files = [] if meshes else ask_files(QtWidgets, window)
+    if not meshes and not files:
+        return
+
+    doc = meshes[0].Document if meshes else (App.ActiveDocument or App.newDocument())
+    doc.openTransaction(__Name__)
+    bodies, problems = [], []
+    try:
+        for path in files:
+            label = os.path.splitext(os.path.basename(path))[0]
+            try:
+                mesh = Mesh.Mesh(path)
+            except Exception as error:
+                problems.append("%s: could not be read (%s)" % (label, error))
+                continue
+            obj = doc.addObject("Mesh::Feature", "Mesh")
+            obj.Label = label
+            obj.Mesh = mesh
+            meshes.append(obj)
+
+        for obj in meshes:
+            simplify = False
+            if obj.Mesh.CountFacets > MANY_TRIANGLES:
+                simplify = ask_simplify(QtWidgets, window, obj.Label, obj.Mesh.CountFacets)
+                if simplify is None:
+                    continue
+            window.statusBar().showMessage("Converting %s ..." % obj.Label)
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+            QtWidgets.QApplication.processEvents(QtCore.QEventLoop.ExcludeUserInputEvents)
+            existing = {o.Name for o in doc.Objects}
+            try:
+                body, done = convert(doc, obj, simplify)
+            except Exception as error:
+                for name in [o.Name for o in doc.Objects if o.Name not in existing]:
+                    if doc.getObject(name):
+                        doc.removeObject(name)
+                problems.append("%s: %s" % (obj.Label, error))
+                continue
+            finally:
+                QtWidgets.QApplication.restoreOverrideCursor()
+            obj.ViewObject.Visibility = False
+            bodies.append(body)
+            box = body.Shape.BoundBox
+            log("%s: %.2f x %.2f x %.2f mm, %d faces%s" % (
+                obj.Label, box.XLength, box.YLength, box.ZLength, len(body.Shape.Faces),
+                " (%s)" % ", ".join(done) if done else ""))
+    finally:
+        doc.commitTransaction()
+
+    if bodies:
+        Gui.activateWorkbench("PartDesignWorkbench")
+        Gui.Selection.clearSelection()
+        view = Gui.getDocument(doc.Name).ActiveView
+        if hasattr(view, "setActiveObject"):  # not a spreadsheet or drawing
+            view.setActiveObject("pdbody", bodies[-1])
+            view.fitAll()
+        box = bodies[-1].Shape.BoundBox
+        window.statusBar().showMessage("%s is ready: %.1f x %.1f x %.1f mm" % (
+            bodies[-1].Label, box.XLength, box.YLength, box.ZLength), 15000)
+    if problems:
+        QtWidgets.QMessageBox.warning(
+            window, __Name__,
+            "Not converted:\n\n%s\n\nTry repairing the file in PrusaSlicer or "
+            "Blender first, then run the macro again." % "\n".join(problems))
+
+
+if __name__ == "__main__" and App.GuiUp:
+    main()
